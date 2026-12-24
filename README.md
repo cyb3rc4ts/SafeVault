@@ -15,6 +15,12 @@ Your vault is `.coffre.vlt` in your home folder; `.coffre.vlt.bak` is the previo
 Back it up on another drive. Never put it on GitHub.
 If `.coffre.vlt` is lost or damaged, copy `.coffre.vlt.bak` over it.
 
+## Features
+Menu in English, French, Spanish, Russian or Arabic (option 9). Reused password warning (6).
+Date of the last change and 3 previous passwords (shown with 2). Encrypted export (7): to restore,
+copy that file to `.coffre.vlt`. CSV import from Chrome or Firefox (8).
+A vault saved by this version cannot be read by older versions.
+
 ## Limits
 - Changes are detected, but someone with access to your files can delete the vault or restore an older copy.
 - No protection against malware or keyloggers on your computer.

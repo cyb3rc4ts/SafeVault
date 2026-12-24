@@ -34,6 +34,26 @@ int main(void) {
         CHECK(strlen(a) == 20 && strlen(b) == 20 && strcmp(a, b));
     }
     remove(p); remove("test.vlt.bak");
+    { /* history, CSV import, encrypted export */
+        int added, skipped;
+        entry *e;
+        remove("copy.vlt");
+        CHECK(vault_create(p, "correct horse battery", &s) == VAULT_OK);
+        CHECK((f = fopen("test.csv", "wb")) != NULL);
+        fputs("name,url,username,password\r\nsite,,me,\"a,\"\"b\"\r\nsite,,me,x\r\n,https://h.org/x,u,pw\r\n", f);
+        fclose(f);
+        CHECK(vault_import_csv(s, "test.csv", &added, &skipped) == VAULT_OK && added == 2 && skipped == 1);
+        e = vault_entries(s);
+        CHECK(!strcmp(e[0].password, "a,\"b") && !strcmp(e[1].site, "h.org") && e[0].changed);
+        vault_set_password(e, "1"); vault_set_password(e, "2"); vault_set_password(e, "3");
+        CHECK(!strcmp(e->old[0], "2") && !strcmp(e->old[2], "a,\"b"));
+        CHECK(vault_export(s, "copy.vlt") == VAULT_OK && vault_export(s, "copy.vlt") == VAULT_EXISTS);
+        vault_close(s);
+        CHECK(vault_open("copy.vlt", "correct horse battery", &s) == VAULT_OK);
+        CHECK(!strcmp(vault_entries(s)[0].old[0], "2"));
+        vault_close(s);
+        remove(p); remove("copy.vlt"); remove("test.csv");
+    }
     puts("All tests passed.");
     return 0;
 }
