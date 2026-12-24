@@ -70,8 +70,10 @@ int vault_save(session *s) {
         CopyFileA(s->path, bak, FALSE);
         ok = MoveFileExA(tmp, s->path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
-        remove(bak);
-        if (link(s->path, bak) != 0) { /* first save, or no hard links */ }
+        if (access(s->path, F_OK) == 0) { /* keep .bak if the vault is gone */
+            remove(bak);
+            if (link(s->path, bak) != 0) { /* no hard links */ }
+        }
         ok = rename(tmp, s->path) == 0;
 #endif
     }
@@ -82,9 +84,16 @@ int vault_save(session *s) {
 int vault_create(const char *path, const char *master, session **out) {
     session *s;
     FILE *f = fopen(path, "rb");
+    char bak[1040];
     int result;
     if (f) { fclose(f); return VAULT_EXISTS; }
     if (!(s = new_session(path))) return VAULT_MEMORY;
+    snprintf(bak, sizeof bak, "%s.bak", path);
+    if ((f = fopen(bak, "rb"))) { /* creating a vault would destroy this backup */
+        fclose(f);
+        vault_close(s);
+        return VAULT_EXISTS;
+    }
     randombytes_buf(s->salt, SALT);
     result = derive(s, master) ? VAULT_MEMORY : vault_save(s);
     if (result) vault_close(s); else *out = s;

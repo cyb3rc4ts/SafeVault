@@ -3,12 +3,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <string>
 #ifdef _WIN32
 #include <conio.h>
 #include <io.h>
+#include <windows.h>
 #else
+#include <csignal>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
@@ -22,6 +24,37 @@ static void clear_screen() {
 #endif
 }
 
+static const int LOCK_SECONDS = 120;
+
+#ifndef _WIN32
+static termios original;
+static void on_signal(int sig) { // never leave the terminal without echo
+    tcsetattr(STDIN_FILENO, TCSANOW, &original);
+    _exit(128 + sig);
+}
+#endif
+
+// Locks and quits if nothing arrives for LOCK_SECONDS.
+static void wait_for_input() {
+#ifdef _WIN32
+    const ULONGLONG start = GetTickCount64();
+    while (!_kbhit()) {
+        if (GetTickCount64() - start < LOCK_SECONDS * 1000ULL) { Sleep(50); continue; }
+#else
+    for (;;) {
+        fd_set in;
+        FD_ZERO(&in);
+        FD_SET(STDIN_FILENO, &in);
+        timeval limit{LOCK_SECONDS, 0};
+        if (select(STDIN_FILENO + 1, &in, nullptr, nullptr, &limit) != 0) return;
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
+#endif
+        clear_screen();
+        std::puts("Locked after 2 minutes of inactivity.");
+        std::exit(0); // the OS releases the memory, and libsodium keys die with the process
+    }
+}
+
 // Reads one line without control characters. Too long input is asked again.
 static void ask(const char *prompt, char *out, size_t size, bool hidden = false) {
     for (;;) {
@@ -31,7 +64,11 @@ static void ask(const char *prompt, char *out, size_t size, bool hidden = false)
         bool too_long = false;
         int c;
 #ifdef _WIN32
-        while ((c = hidden ? _getch() : std::getchar()) != '\r' && c != '\n') {
+        for (bool first = true;; first = false) {
+            // In visible prompts the console hands over whole lines: wait only once.
+            if (hidden || first) wait_for_input();
+            c = hidden ? _getch() : std::getchar();
+            if (c == '\r' || c == '\n') break;
             if (c == EOF || c == 3) std::exit(0);
             if (c == 0 || c == 224) { _getch(); continue; }
             if (c == '\b') { if (n) --n; continue; }
@@ -41,7 +78,9 @@ static void ask(const char *prompt, char *out, size_t size, bool hidden = false)
         termios quiet = old;
         if (hidden) quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet);
-        while ((c = std::getchar()) != '\n') {
+        for (;;) {
+            wait_for_input();
+            if ((c = std::getchar()) == '\n') break;
             if (c == EOF) { tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); std::exit(0); }
 #endif
             if (c < 32 || c == 127) continue;
@@ -78,6 +117,11 @@ static session *unlock(const std::string &path) {
             if (r == VAULT_AUTH) std::puts("Wrong password, or the file was modified or damaged.");
             else if (r != VAULT_OK) { std::puts("Cannot read the vault."); break; }
         }
+    } else if (FILE *b = std::fopen((path + ".bak").c_str(), "rb")) {
+        std::fclose(b);
+        std::printf("Vault missing, but a backup exists.\nRename %s.bak to %s, then start again.\n",
+                    path.c_str(), path.c_str());
+        return nullptr;
     } else {
         std::puts("Welcome! Choose a master password: a sentence of several words is best.\n"
                   "If you forget it, NOBODY can recover your passwords.");
@@ -103,6 +147,10 @@ int main() {
     const char *home = std::getenv("HOME");
     const bool terminal = isatty(STDIN_FILENO) != 0;
     umask(077); // only you can read the vault
+    if (terminal) {
+        tcgetattr(STDIN_FILENO, &original);
+        for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) std::signal(sig, on_signal);
+    }
 #endif
     if (!home || !terminal) {
         std::puts("Please run this in PowerShell, Command Prompt or a Linux terminal (not Git Bash).");
@@ -117,9 +165,7 @@ int main() {
     for (;;) {
         std::puts("\n1) Add or change  2) Show a password  3) List sites  4) Delete  5) Lock and quit");
         char choice[8], site[64];
-        const std::time_t asked = std::time(nullptr);
         ask("Your choice: ", choice, sizeof choice);
-        if (std::time(nullptr) - asked > 120) { std::puts("Locked after 2 minutes of inactivity."); break; }
         clear_screen();
         if (choice[0] == '5') break;
         if (choice[0] == '3') {
@@ -149,7 +195,7 @@ int main() {
             std::puts("No such site (option 3 lists them).");
         } else if (choice[0] == '2') {
             std::printf("User: %s\nPassword: %s\n", e->user, e->password);
-            ask("Press Enter to hide.", choice, sizeof choice);
+            ask("Press Enter to hide.", choice, sizeof choice, true);
             clear_screen();
         } else {
             ask("Type yes to delete: ", choice, sizeof choice);
