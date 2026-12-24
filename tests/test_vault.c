@@ -52,7 +52,30 @@ int main(void) {
         CHECK(vault_open("copy.vlt", "correct horse battery", &s) == VAULT_OK);
         CHECK(!strcmp(vault_entries(s)[0].old[0], "2"));
         vault_close(s);
-        remove(p); remove("copy.vlt"); remove("test.csv");
+        /* only one holder at a time, and the master password can be changed */
+        {
+            session *other = NULL;
+            CHECK(vault_open(p, "correct horse battery", &s) == VAULT_OK);
+            CHECK(vault_open(p, "correct horse battery", &other) == VAULT_BUSY);
+            CHECK(vault_check_master(s, "wrong password") == VAULT_AUTH);
+            CHECK(vault_check_master(s, "correct horse battery") == VAULT_OK);
+            CHECK(vault_change_master(s, "a brand new passphrase") == VAULT_OK);
+            vault_close(s);
+            CHECK(vault_open(p, "correct horse battery", &s) == VAULT_AUTH);
+            CHECK(vault_open("test.vlt.bak", "correct horse battery", &s) == VAULT_AUTH);
+            CHECK(vault_open(p, "a brand new passphrase", &s) == VAULT_OK);
+            vault_close(s);
+            CHECK(!vault_exists("test.vlt.tmp") && !vault_exists("test.vlt.bak.tmp"));
+        }
+        {
+            char g[21];
+            for (int i = 0; i < 500; i++) {
+                vault_generate(g, sizeof g);
+                CHECK(strpbrk(g, "23456789") && strpbrk(g, "!#$%&*+-=?@"));
+            }
+        }
+        remove(p); remove("test.vlt.bak"); remove("copy.vlt"); remove("test.csv");
+        remove("test.vlt.lock"); remove("copy.vlt.lock"); remove("test.vlt.bak.lock");
     }
     puts("All tests passed.");
     return 0;

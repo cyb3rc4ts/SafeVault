@@ -6,28 +6,40 @@
 #include <ctime>
 #include <string>
 #ifdef _WIN32
-#include <conio.h>
 #include <io.h>
 #include <windows.h>
 #else
 #include <csignal>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
 #endif
+#endif
+
+static session *current = nullptr; // wiped before any early exit
 
 static void clear_screen() {
 #ifdef _WIN32
-    std::system("cls");
-#else
-    std::fputs("\033[3J\033[2J\033[H", stdout);
+    // The escape sequence also erases the scrollback, which "cls" may keep.
+    HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode;
+    std::fflush(stdout);
+    if (!GetConsoleMode(console, &mode) || !SetConsoleMode(console, mode | 0x0004 /* VT */)) {
+        std::system("cls");
+        return;
+    }
 #endif
+    std::fputs("\033[3J\033[2J\033[H", stdout);
+    std::fflush(stdout);
 }
 
-enum {MENU,CHOICE,SITE,USER,PASS,REPLACE,SAVED,NOSAVE,FULL,NOSITE,HIDE,DEL,CHANGED_ON,OLD,REUSED,NOREUSE,EXPORT,EXPORTED,EXPFAIL,CSV,IMPORTED,IMPFAIL,DELCSV,DELETED,KEPT,MASTER,WRONG,READERR,WELCOME,NEWM,AGAIN,TOOSHORT,MISMATCH,CREATEERR,BACKUP,LOCKED,QUIT,TOOLONG};
+enum {MENU,CHOICE,SITE,USER,PASS,REPLACE,SAVED,NOSAVE,FULL,NOSITE,HIDE,DEL,CHANGED_ON,OLD,REUSED,NOREUSE,EXPORT,EXPORTED,EXPFAIL,CSV,IMPORTED,IMPFAIL,DELCSV,DELETED,KEPT,MASTER,WRONG,READERR,WELCOME,NEWM,AGAIN,TOOSHORT,MISMATCH,CREATEERR,BACKUP,LOCKED,QUIT,TOOLONG,BUSY,SIMILAR,CHANGED_MASTER};
 static const char *const TEXT[][5] = {
-{"1) Add/change 2) Show 3) List 4) Delete 5) Quit 6) Reused 7) Export 8) Import CSV 9) Language","1) Ajouter/modifier 2) Afficher 3) Liste 4) Supprimer 5) Quitter 6) Réutilisés 7) Exporter 8) Importer CSV 9) Langue","1) Añadir/cambiar 2) Mostrar 3) Lista 4) Borrar 5) Salir 6) Repetidas 7) Exportar 8) Importar CSV 9) Idioma","1) Добавить/изменить 2) Показать 3) Список 4) Удалить 5) Выход 6) Повторы 7) Экспорт 8) Импорт CSV 9) Язык","1) إضافة/تعديل 2) عرض 3) القائمة 4) حذف 5) خروج 6) المكررة 7) تصدير 8) استيراد CSV 9) اللغة"},
+{"1) Add/change 2) Show 3) List 4) Delete 5) Quit 6) Reused 7) Export 8) Import CSV 9) Language 0) Master password","1) Ajouter/modifier 2) Afficher 3) Liste 4) Supprimer 5) Quitter 6) Réutilisés 7) Exporter 8) Importer CSV 9) Langue 0) Mot de passe maître","1) Añadir/cambiar 2) Mostrar 3) Lista 4) Borrar 5) Salir 6) Repetidas 7) Exportar 8) Importar CSV 9) Idioma 0) Contraseña maestra","1) Добавить/изменить 2) Показать 3) Список 4) Удалить 5) Выход 6) Повторы 7) Экспорт 8) Импорт CSV 9) Язык 0) Мастер-пароль","1) إضافة/تعديل 2) عرض 3) القائمة 4) حذف 5) خروج 6) المكررة 7) تصدير 8) استيراد CSV 9) اللغة 0) كلمة المرور الرئيسية"},
 {"Your choice","Votre choix","Su opción","Ваш выбор","اختيارك"},
 {"Site name","Nom du site","Nombre del sitio","Название сайта","اسم الموقع"},
 {"Username or email","Identifiant ou e-mail","Usuario o correo","Логин или e-mail","اسم المستخدم أو البريد"},
@@ -65,6 +77,9 @@ static const char *const TEXT[][5] = {
 {"Locked after 2 minutes of inactivity.","Verrouillé après 2 minutes d'inactivité.","Bloqueado tras 2 minutos de inactividad.","Блокировка после 2 минут бездействия.","تم القفل بعد دقيقتين من الخمول."},
 {"Vault locked.","Coffre verrouillé.","Caja bloqueada.","Хранилище заблокировано.","تم قفل الخزنة."},
 {"Too long, try again.","Trop long, recommencez.","Demasiado largo, repita.","Слишком длинно, ещё раз.","طويل جداً، أعد المحاولة."},
+{"The vault is already open in another window.","Le coffre est déjà ouvert dans une autre fenêtre.","La caja ya está abierta en otra ventana.","Хранилище уже открыто в другом окне.","الخزنة مفتوحة في نافذة أخرى."},
+{"Similar sites:","Sites ressemblants :","Sitios parecidos:","Похожие сайты:","مواقع مشابهة:"},
+{"Master password changed. Old exports still use the old one.","Mot de passe maître changé. Les anciens exports gardent l'ancien.","Contraseña maestra cambiada. Las copias exportadas usan la anterior.","Мастер-пароль изменён. Старые экспорты открываются прежним.","تم تغيير كلمة المرور. النسخ المصدرة القديمة تستخدم السابقة."},
 };
 static int lang = 0;
 static const char *T(int id) { return TEXT[id][lang]; }
@@ -96,28 +111,72 @@ static void on_signal(int sig) { // never leave the terminal without echo
 }
 #endif
 
-// Locks and quits if nothing arrives for LOCK_SECONDS.
-static void wait_for_input() {
-#ifdef _WIN32
-    const ULONGLONG start = GetTickCount64();
-    while (!_kbhit()) {
-        if (GetTickCount64() - start < LOCK_SECONDS * 1000ULL) { Sleep(50); continue; }
-#else
-    for (;;) {
-        fd_set in;
-        FD_ZERO(&in);
-        FD_SET(STDIN_FILENO, &in);
-        timeval limit{LOCK_SECONDS, 0};
-        if (select(STDIN_FILENO + 1, &in, nullptr, nullptr, &limit) != 0) return;
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
-#endif
-        clear_screen();
-        say(T(LOCKED));
-        std::exit(0); // the OS releases the memory, and libsodium keys die with the process
-    }
+[[noreturn]] static void lock_and_quit() {
+    vault_close(current); // erases the key and the passwords
+    current = nullptr;
+    clear_screen();
+    say(T(LOCKED));
+    std::exit(0);
 }
 
-// Reads one line without control characters. Too long input is asked again.
+#ifdef _WIN32
+static std::string utf8(const wchar_t *wide, int length) {
+    const int size = WideCharToMultiByte(CP_UTF8, 0, wide, length, nullptr, 0, nullptr, nullptr);
+    std::string out(size > 0 ? size : 0, '\0');
+    if (size > 0) WideCharToMultiByte(CP_UTF8, 0, wide, length, &out[0], size, nullptr, nullptr);
+    return out;
+}
+
+static void echo(const wchar_t *text, DWORD length) {
+    DWORD written;
+    WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), text, length, &written, nullptr);
+}
+
+// Reads key by key as Unicode, so that every keystroke restarts the lock timer.
+static std::wstring read_line(bool hidden) {
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    std::wstring line;
+    line.reserve(1024); // no reallocation leaving copies of a password behind
+    for (;;) {
+        if (WaitForSingleObject(input, LOCK_SECONDS * 1000) == WAIT_TIMEOUT) lock_and_quit();
+        INPUT_RECORD record;
+        DWORD count = 0;
+        if (!ReadConsoleInputW(input, &record, 1, &count) || !count) lock_and_quit();
+        if (record.EventType != KEY_EVENT) continue;
+        const KEY_EVENT_RECORD &key = record.Event.KeyEvent;
+        const wchar_t c = key.uChar.UnicodeChar;
+        // Alt+numpad characters arrive when Alt is released.
+        if (!c || (!key.bKeyDown && key.wVirtualKeyCode != VK_MENU)) continue;
+        if (c == L'\r') break;
+        if (c == 3) { vault_close(current); std::exit(0); }
+        if (c == L'\b') {
+            if (line.empty()) continue;
+            const bool pair = line.back() >= 0xDC00 && line.back() <= 0xDFFF && line.size() > 1;
+            line.resize(line.size() - (pair ? 2 : 1));
+            if (!hidden) echo(L"\b \b", 3);
+            continue;
+        }
+        if (c < 32 || c == 127 || line.size() >= 1000) continue;
+        line += c;
+        if (!hidden) echo(&c, 1);
+    }
+    echo(L"\r\n", 2);
+    return line;
+}
+#else
+// Locks and quits if nothing arrives for LOCK_SECONDS.
+static void wait_for_input() {
+    fd_set in;
+    FD_ZERO(&in);
+    FD_SET(STDIN_FILENO, &in);
+    timeval limit{LOCK_SECONDS, 0};
+    if (select(STDIN_FILENO + 1, &in, nullptr, nullptr, &limit) != 0) return;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
+    lock_and_quit();
+}
+#endif
+
+// Reads one line of UTF-8 without control characters. Too long input is asked again.
 static void ask(const char *prompt, char *out, size_t size, bool hidden = false) {
     for (;;) {
         show(prompt);
@@ -125,16 +184,13 @@ static void ask(const char *prompt, char *out, size_t size, bool hidden = false)
         std::fflush(stdout);
         size_t n = 0;
         bool too_long = false;
-        int c;
 #ifdef _WIN32
-        for (bool first = true;; first = false) {
-            // In visible prompts the console hands over whole lines: wait only once.
-            if (hidden || first) wait_for_input();
-            c = hidden ? _getch() : std::getchar();
-            if (c == '\r' || c == '\n') break;
-            if (c == EOF || c == 3) std::exit(0);
-            if (c == 0 || c == 224) { _getch(); continue; }
-            if (c == '\b') { if (n) --n; continue; }
+        std::wstring wide = read_line(hidden);
+        std::string line = utf8(wide.data(), static_cast<int>(wide.size()));
+        if (line.size() < size) { n = line.size(); std::memcpy(out, line.data(), n); }
+        else too_long = true;
+        if (!wide.empty()) sodium_memzero(&wide[0], wide.size() * sizeof wide[0]);
+        if (!line.empty()) sodium_memzero(&line[0], line.size());
 #else
         termios old{};
         tcgetattr(STDIN_FILENO, &old);
@@ -143,17 +199,16 @@ static void ask(const char *prompt, char *out, size_t size, bool hidden = false)
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet);
         for (;;) {
             wait_for_input();
-            if ((c = std::getchar()) == '\n') break;
-            if (c == EOF) { tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); std::exit(0); }
-#endif
+            const int c = std::getchar();
+            if (c == '\n') break;
+            if (c == EOF) { tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); vault_close(current); std::exit(0); }
             if (c < 32 || c == 127) continue;
             if (n + 1 < size) out[n++] = static_cast<char>(c); else too_long = true;
         }
-#ifndef _WIN32
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &old);
+        if (hidden) std::puts("");
 #endif
         out[n] = 0;
-        if (hidden) std::puts("");
         if (!too_long) return;
         say(T(TOOLONG));
     }
@@ -187,6 +242,99 @@ static void reused(const entry *all, const char *only = nullptr) {
     if (!any && !only) say(T(NOREUSE));
 }
 
+// Lists the sites containing the text (ASCII letters in any case).
+static void similar(const entry *all, const char *text) {
+    const auto lower = [](std::string s) {
+        for (char &c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return s;
+    };
+    const std::string wanted = lower(text);
+    bool any = false;
+    for (int i = 0; i < VAULT_ENTRIES; ++i) {
+        if (!all[i].site[0] || lower(all[i].site).find(wanted) == std::string::npos) continue;
+        if (!any) say(T(SIMILAR));
+        any = true;
+        show("- "); say(all[i].site);
+    }
+}
+
+#ifdef _WIN32
+// Older versions stored typed text in the console code page, not in UTF-8.
+static std::string from_code_page(const char *text, UINT page) {
+    wchar_t wide[512];
+    const int n = MultiByteToWideChar(page, 0, text, -1, wide, 512);
+    return n > 1 ? utf8(wide, n - 1) : std::string(text);
+}
+
+static std::string to_code_page(const char *text, UINT page) {
+    wchar_t wide[512];
+    char out[512];
+    if (!MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, 512) ||
+        !WideCharToMultiByte(page, 0, wide, -1, out, 512, nullptr, nullptr)) return text;
+    return out;
+}
+
+static void upgrade_field(char *field, size_t size) {
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, field, -1, nullptr, 0)) return;
+    const std::string fixed = from_code_page(field, GetConsoleCP());
+    if (fixed.size() < size) std::snprintf(field, size, "%s", fixed.c_str());
+}
+
+static void upgrade_encoding(entry *all) {
+    for (int i = 0; i < VAULT_ENTRIES; ++i) {
+        upgrade_field(all[i].site, sizeof all[i].site);
+        upgrade_field(all[i].user, sizeof all[i].user);
+        upgrade_field(all[i].password, sizeof all[i].password);
+        for (auto &old : all[i].old) upgrade_field(old, sizeof old);
+    }
+}
+#endif
+
+// Opens the vault; on Windows also tries the encodings used by older versions.
+static int open_vault(const char *path, const char *master, session **s) {
+    int r = vault_open(path, master, s);
+#ifdef _WIN32
+    for (UINT page : {GetConsoleCP(), GetACP()}) {
+        if (r != VAULT_AUTH) break;
+        std::string old = to_code_page(master, page);
+        if (old != master) r = vault_open(path, old.c_str(), s);
+        if (!old.empty()) sodium_memzero(&old[0], old.size());
+    }
+#endif
+    return r;
+}
+
+// Asks twice for a new master password of at least 12 characters (not bytes).
+static void new_master(char *master, size_t size) {
+    char again[256];
+    for (;;) {
+        ask(T(NEWM), master, size, true);
+        int length = 0;
+        for (const char *c = master; *c; ++c) length += (*c & 0xC0) != 0x80;
+        if (length < 12) { say(T(TOOSHORT)); continue; }
+        ask(T(AGAIN), again, sizeof again, true);
+        if (!std::strcmp(master, again)) break;
+        say(T(MISMATCH));
+    }
+    sodium_memzero(again, sizeof again);
+}
+
+static void change_master(session *s) {
+    char master[256];
+    ask(T(MASTER), master, sizeof master, true);
+    int r = vault_check_master(s, master);
+#ifdef _WIN32
+    for (UINT page : {GetConsoleCP(), GetACP()})
+        if (r == VAULT_AUTH) r = vault_check_master(s, to_code_page(master, page).c_str());
+#endif
+    if (r != VAULT_OK) say(T(WRONG));
+    else {
+        new_master(master, sizeof master);
+        say(T(vault_change_master(s, master) == VAULT_OK ? CHANGED_MASTER : NOSAVE));
+    }
+    sodium_memzero(master, sizeof master);
+}
+
 // Asks for a file path; quotes added by drag and drop are removed.
 static void ask_path(int prompt, char *path, size_t size) {
     ask(T(prompt), path, size);
@@ -204,49 +352,49 @@ static void choose_language(const std::string &file) {
     ask("1-5", answer, sizeof answer);
     if (answer[0] < '1' || answer[0] > '5') return;
     lang = answer[0] - '1';
-    if (FILE *f = std::fopen(file.c_str(), "w")) { std::fputc(answer[0], f); std::fclose(f); }
+    if (FILE *f = vault_fopen(file.c_str(), "w")) { std::fputc(answer[0], f); std::fclose(f); }
 }
 
 static session *unlock(const std::string &path) {
-    char master[256], again[256];
+    char master[256];
     session *s = nullptr;
-    if (FILE *f = std::fopen(path.c_str(), "rb")) {
-        std::fclose(f);
+    const std::string backup = path + ".bak";
+    if (vault_exists(path.c_str())) {
         for (int attempt = 0; attempt < 3 && !s; ++attempt) {
             ask(T(MASTER), master, sizeof master, true);
-            int r = vault_open(path.c_str(), master, &s);
+            const int r = open_vault(path.c_str(), master, &s);
             if (r == VAULT_AUTH) say(T(WRONG));
-            else if (r != VAULT_OK) { say(T(READERR)); break; }
+            else if (r != VAULT_OK) { say(T(r == VAULT_BUSY ? BUSY : READERR)); break; }
         }
-    } else if (FILE *b = std::fopen((path + ".bak").c_str(), "rb")) {
-        std::fclose(b);
+    } else if (vault_exists(backup.c_str())) {
         say(T(BACKUP));
-        say((path + ".bak").c_str());
+        say(backup.c_str());
         return nullptr;
     } else {
         say(T(WELCOME));
-        for (;;) {
-            ask(T(NEWM), master, sizeof master, true);
-            if (std::strlen(master) < 12) { say(T(TOOSHORT)); continue; }
-            ask(T(AGAIN), again, sizeof again, true);
-            if (!std::strcmp(master, again)) break;
-            say(T(MISMATCH));
-        }
-        if (vault_create(path.c_str(), master, &s) != VAULT_OK) say(T(CREATEERR));
+        new_master(master, sizeof master);
+        const int r = vault_create(path.c_str(), master, &s);
+        if (r != VAULT_OK) say(T(r == VAULT_BUSY ? BUSY : CREATEERR));
     }
     sodium_memzero(master, sizeof master);
-    sodium_memzero(again, sizeof again);
     return s;
 }
 
 int main() {
 #ifdef _WIN32
-    const char *home = std::getenv("USERPROFILE");
+    const wchar_t *profile = _wgetenv(L"USERPROFILE");
+    const std::string folder = profile ? utf8(profile, static_cast<int>(wcslen(profile))) : "";
+    const char *home = folder.empty() ? nullptr : folder.c_str();
     const bool terminal = _isatty(_fileno(stdin)) != 0;
 #else
     const char *home = std::getenv("HOME");
     const bool terminal = isatty(STDIN_FILENO) != 0;
     umask(077); // only you can read the vault
+    const rlimit no_core{0, 0};
+    setrlimit(RLIMIT_CORE, &no_core); // a crash must not write passwords to disk
+#ifdef __linux__
+    prctl(PR_SET_DUMPABLE, 0);
+#endif
     if (terminal) {
         tcgetattr(STDIN_FILENO, &original);
         for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) std::signal(sig, on_signal);
@@ -259,7 +407,7 @@ int main() {
     std::setvbuf(stdin, nullptr, _IONBF, 0); // no hidden copy of what you type
     const std::string path = std::string(home) + "/.coffre.vlt";
     const std::string langfile = std::string(home) + "/.coffre.lang";
-    if (FILE *f = std::fopen(langfile.c_str(), "r")) {
+    if (FILE *f = vault_fopen(langfile.c_str(), "r")) {
         const int c = std::fgetc(f);
         if (c >= '1' && c <= '5') lang = c - '1';
         std::fclose(f);
@@ -268,7 +416,11 @@ int main() {
     }
     session *s = unlock(path);
     if (!s) return 1;
+    current = s;
     entry *all = vault_entries(s);
+#ifdef _WIN32
+    upgrade_encoding(all);
+#endif
 
     for (;;) {
         std::puts("");
@@ -276,7 +428,7 @@ int main() {
         char choice[8], site[64], file[1000];
         ask(T(CHOICE), choice, sizeof choice);
         clear_screen();
-        const char c = choice[0];
+        const char c = choice[0] && !choice[1] ? choice[0] : 0;
         if (c == '5') break;
         if (c == '3') {
             for (int i = 0; i < VAULT_ENTRIES; ++i)
@@ -295,10 +447,12 @@ int main() {
             if (!save(s)) continue;
             reused(all);
             ask(T(DELCSV), choice, sizeof choice);
-            const bool gone = choice[0] == 'y' && std::remove(file) == 0;
+            const bool gone = choice[0] == 'y' && vault_remove(file) == 0;
             say(T(gone ? DELETED : KEPT));
         } else if (c == '9') {
             choose_language(langfile);
+        } else if (c == '0') {
+            change_master(s);
         }
         if (c != '1' && c != '2' && c != '4') continue;
         ask(T(SITE), site, sizeof site);
@@ -319,12 +473,14 @@ int main() {
             if (!password[0]) vault_generate(password, 21);
             if (fresh) sodium_memzero(e, sizeof *e);
             std::snprintf(e->site, sizeof e->site, "%s", site);
-            std::snprintf(e->user, sizeof e->user, "%s", user);
+            // Enter keeps the username of an existing entry.
+            if (fresh || user[0]) std::snprintf(e->user, sizeof e->user, "%s", user);
             vault_set_password(e, password);
             sodium_memzero(password, sizeof password);
             if (save(s)) reused(all, e->password);
         } else if (!e) {
             say(T(NOSITE));
+            similar(all, site);
         } else if (c == '2') {
             char date[16] = "?";
             const std::time_t when = static_cast<std::time_t>(e->changed);
@@ -342,6 +498,7 @@ int main() {
         }
     }
     vault_close(s);
+    current = nullptr;
     clear_screen();
     say(T(QUIT));
     return 0;
